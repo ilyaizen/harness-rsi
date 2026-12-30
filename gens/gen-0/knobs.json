@@ -1,0 +1,6 @@
+{
+ "max_turns": 25,
+ "default_timeout_s": 30,
+ "max_timeout_s": 300,
+ "max_output_chars": 8000
+}
