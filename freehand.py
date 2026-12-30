@@ -43,6 +43,21 @@ BASH_TOOL = {
 DEFAULTS = {"max_turns": 25, "default_timeout_s": 30, "max_timeout_s": 300, "max_output_chars": 8000}
 ROLES = {"system", "user", "assistant", "tool"}
 BWRAP = shutil.which("bwrap")
+USR_MERGE_LINKS = ("/bin", "/lib", "/lib64", "/sbin")
+
+
+def _usr_link_args() -> list[str]:
+    """Derive /bin, /lib, /lib64, /sbin inside the sandbox from the host layout."""
+    args: list[str] = []
+    for link in USR_MERGE_LINKS:
+        if not os.path.exists(link):
+            continue
+        real = os.path.realpath(link)
+        if real.startswith("/usr/"):
+            args += ["--symlink", real[1:], link]
+        else:
+            args += ["--ro-bind", real, link]
+    return args
 
 
 def _valid_transcript(text: str) -> list[dict] | None:
@@ -96,19 +111,18 @@ class Harness:
         sb = str(self.sandbox)
         if self.sandbox_mode == "bwrap":
             argv = [
-                BWRAP or "bwrap", "--die-with-parent", "--unshare-net",
-                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                "--bind", sb, sb, "--chdir", sb,
+                BWRAP or "bwrap", "--die-with-parent", "--unshare-net", "--unshare-pid",
+                "--ro-bind", "/usr", "/usr",
+                *_usr_link_args(),
+                "--ro-bind", "/etc", "/etc",
+                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                "--bind", sb, "/work", "--chdir", "/work",
                 "--clearenv",
-                "--setenv", "PATH", os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "--setenv", "HOME", sb,
+                "--setenv", "PATH", "/usr/bin:/bin",
+                "--setenv", "HOME", "/work",
                 "--setenv", "LANG", "C.UTF-8",
+                "bash", "-c", command,
             ]
-            # keep provider credentials out of the agent's reach
-            for p in (Path.home() / ".hermes" / "auth.json", Path.home() / ".hermes" / ".env"):
-                if p.exists():
-                    argv += ["--ro-bind", "/dev/null", str(p)]
-            argv += ["bash", "-c", command]
             return argv, None
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -175,11 +189,12 @@ class Harness:
         stats = {
             "turns": 0, "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
             "cost_usd": 0.0, "priced": True, "done": False, "commands": [], "meter": [],
-            "elapsed_s": 0.0,
+            "elapsed_s": 0.0, "finish_reasons": [],
         }
         max_turns = int(self.knobs["max_turns"])
         for turn in range(1, max_turns + 1):
             resp = llm.chat(transcript, tools=[BASH_TOOL], model=self.model)
+            stats["finish_reasons"].append(resp.get("finish_reason"))
             u = resp["usage"]
             cost = resp["cost_usd"]
             stats["prompt_tokens"] += u["prompt"]

@@ -115,10 +115,11 @@ def cost_usd(base: str, key: str, model: str, usage: dict) -> float | None:
 
 def chat(messages: list[dict], tools: list[dict] | None, model: str | None = None,
          base_url: str | None = None, api_key: str | None = None,
-         max_tokens: int = 4096, timeout: float = 180) -> dict:
+         max_tokens: int = 8192, timeout: float = 180) -> dict:
     """One chat-completion call. Returns {'message', 'usage', 'finish_reason', 'cost_usd', 'model'}."""
     base, key, mdl = resolve(base_url, api_key, model)
-    body: dict = {"model": mdl, "messages": messages, "max_tokens": max_tokens}
+    temp = float(os.environ.get("HARNESS_TEMPERATURE", "0"))
+    body: dict = {"model": mdl, "messages": messages, "max_tokens": max_tokens, "temperature": temp}
     if tools:
         body["tools"] = tools
     req = urllib.request.Request(

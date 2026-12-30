@@ -16,12 +16,14 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
 import evals
+import llm
 import tasks
 from freehand import Harness
 
@@ -29,23 +31,24 @@ HERE = Path(__file__).resolve().parent
 TEMPLATE_GENS = HERE / "gens"
 
 META_TASK = """\
-This directory contains a harness for a shell agent and the results it just produced.
+This directory contains a harness for a shell agent and its dev results.
 
-Files you may edit, in place:
-- current/prompt.md: the system prompt given to the agent.
-- current/notes.md: extra notes appended to the system prompt (may be empty).
-- current/knobs.json: JSON with max_turns, default_timeout_s, max_timeout_s, max_output_chars.
+Edit only these files in place:
+- current/prompt.md: system prompt (at most 400 words).
+- current/notes.md: notes appended to the system prompt (may be empty).
+- current/knobs.json: max_turns, default_timeout_s, max_timeout_s, max_output_chars.
 
-report.json holds the results of the current harness on the dev task suite: for every task its
-instruction, whether the agent passed, the turns and tokens used, and the total score. The
-directory transcripts/ holds the full transcript.json conversations of the tasks that spent the
-most tokens. The agent solves each task in a fresh directory with one bash tool; its conversation
-lives in transcript.json inside that directory and it can edit that file with bash.
+Read-only:
+- report.json: dev scores, task instructions, outcomes, turns, and token counts.
+- transcripts/*.json: full conversations for the most token-expensive tasks.
 
-Goal: edit the three files so the next evaluation scores higher on the same task suite, or scores
-the same with at least 5% fewer total tokens (prompt + completion). A verification gate re-runs the
-suite and keeps your edit only if one of those holds. Do not change anything outside current/.
-Keep prompt.md at or under 400 words. When finished, reply without a tool call."""
+Do not explore beyond the listed files. Make your first edit after at most 10 bash calls.
+Each task runs in a fresh directory with one bash tool and an editable transcript.json.
+Every word of prompt.md and notes.md is re-sent on every turn of every task. Keep both minimal.
+
+The verification gate re-runs the same dev suite and keeps your edit only if the score improves
+or stays the same with at least 5% fewer median total tokens (prompt + completion).
+When your edits are saved, reply with one short sentence and no tool call."""
 
 
 def _copy_gen(src: Path, dst: Path) -> Path:
@@ -90,14 +93,19 @@ def _diff(a: Path, b: Path) -> str:
 
 
 def _gen_snapshot(d: dict) -> dict:
-    return {k: d[k] for k in ("score", "passed", "total", "prompt_tokens", "completion_tokens",
-                              "cached_tokens", "cost_usd", "elapsed_s")} | {
-        "tasks": [{"id": t["id"], "passed": t["passed"], "turns": t["turns"], "detail": t["detail"][:200]}
-                  for t in d["tasks"]]
-    }
+    out = {k: d.get(k) for k in ("score", "scores", "passed", "total", "tokens", "token_totals",
+                                 "prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd",
+                                 "elapsed_s", "repeats")}
+    out["tasks"] = [{"id": t["id"], "passed": t["passed"], "pass_rate": t.get("pass_rate"),
+                     "turns": t["turns"], "truncated": t.get("truncated", False),
+                     "detail": str(t["detail"])[:200]} for t in d["tasks"]]
+    return out
 
 
-def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mode: str | None = None) -> dict:
+def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mode: str | None = None,
+        repeats: int = 2) -> dict:
+    # Mirror llm.resolve model precedence without resolving credentials for reporting.
+    effective_model = model or os.environ.get("HARNESS_MODEL") or llm.DEFAULT_MODEL
     stamp = time.strftime("%Y%m%d-%H%M%S")
     root = out / f"rsi-{stamp}"
     gens = root / "gens"
@@ -106,9 +114,10 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
 
     history: list[dict] = []
 
-    print(f"== gen 0 (baseline) on dev ==", flush=True)
-    base_eval = evals.evaluate(gens / "gen-0", "dev", root / "eval" / "gen-0-dev",
-                               workers=workers, model=model, sandbox_mode=sandbox_mode, meter_out=True)
+    print(f"== gen 0 (baseline) on dev, {repeats} repeats ==", flush=True)
+    base_eval = evals.evaluate_repeated(gens / "gen-0", "dev", root / "eval" / "gen-0-dev",
+                                        repeats=repeats, workers=workers, model=model,
+                                        sandbox_mode=sandbox_mode, meter_out=True)
     best = {"gen": 0, "dev": base_eval}
     history.append({"generation": 0, "status": "baseline", "attempt": None,
                     "dev": _gen_snapshot(base_eval), "holdout": None, "id": "gen-0"})
@@ -125,10 +134,13 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
             "score": best["dev"]["score"],
             "passed": best["dev"]["passed"],
             "total": best["dev"]["total"],
+            "median_total_tokens": best["dev"]["tokens"],
+            "token_totals_by_repeat": best["dev"]["token_totals"],
             "tasks": [{
                 "id": t["id"],
                 "instruction": tasks.BY_ID[t["id"]].prompt,
                 "passed": t["passed"],
+                "pass_rate": t.get("pass_rate"),
                 "detail": t["detail"],
                 "turns": t["turns"],
                 "prompt_tokens": t["prompt_tokens"],
@@ -168,12 +180,24 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
             "prompt_tokens": mst["prompt_tokens"],
             "completion_tokens": mst["completion_tokens"],
             "cost_usd": mst.get("cost_usd"),
+            "finish_reasons": mst.get("finish_reasons") or [],
             "elapsed_s": round(time.time() - t0, 1),
             "error": meta_err,
         }
 
         cand = gens / f"gen-{g}"
         _copy_gen(meta / "current", cand)
+        identical = all(
+            (best_dir / name).is_file() == (cand / name).is_file()
+            and (not (best_dir / name).is_file() or (best_dir / name).read_bytes() == (cand / name).read_bytes())
+            for name in ("prompt.md", "notes.md", "knobs.json")
+        )
+        if identical:
+            print(f"  candidate rejected: meta-agent made no edits (finish_reasons={mst.get('finish_reasons')})", flush=True)
+            history.append({"generation": g, "status": "rejected-noop", "attempt": g, "id": cand.name,
+                            "meta": meta_snap, "dev": None, "holdout": None})
+            (root / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
+            continue
         ok, why = _validate_gen(cand)
         if not ok:
             print(f"  candidate rejected before eval: {why}", flush=True)
@@ -182,20 +206,22 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
             (root / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
             continue
 
-        print(f"== gen {g}: verification gate on dev ({why}) ==", flush=True)
-        cand_eval = evals.evaluate(cand, "dev", root / "eval" / f"gen-{g}-dev",
-                                   workers=workers, model=model, sandbox_mode=sandbox_mode, meter_out=True)
-        cur_tokens = best["dev"]["prompt_tokens"] + best["dev"]["completion_tokens"]
-        new_tokens = cand_eval["prompt_tokens"] + cand_eval["completion_tokens"]
-        accept = (cand_eval["score"] > best["dev"]["score"]
-                  or (cand_eval["score"] == best["dev"]["score"] and new_tokens < cur_tokens * 0.95))
+        print(f"== gen {g}: verification gate on dev, {repeats} repeats ({why}) ==", flush=True)
+        cand_eval = evals.evaluate_repeated(cand, "dev", root / "eval" / f"gen-{g}-dev",
+                                            repeats=repeats, workers=workers, model=model,
+                                            sandbox_mode=sandbox_mode, meter_out=True)
+        cur_tokens = best["dev"]["tokens"]
+        new_tokens = cand_eval["tokens"]
+        accept = (cand_eval["score"] > best["dev"]["score"] + 1e-9
+                  or (cand_eval["score"] >= best["dev"]["score"] - 1e-9 and new_tokens <= cur_tokens * 0.95))
         status = "accepted" if accept else "rejected-no-gain"
         diff = (_diff(best_dir / "prompt.md", cand / "prompt.md")
                 + _diff(best_dir / "notes.md", cand / "notes.md")
                 + _diff(best_dir / "knobs.json", cand / "knobs.json"))
         (root / f"diff-gen-{g}.patch").write_text(diff, encoding="utf-8")
         print(f"  {status}: dev {best['dev']['score']:.3f} -> {cand_eval['score']:.3f}, "
-              f"tokens {cur_tokens} -> {new_tokens}", flush=True)
+              f"median tokens {cur_tokens} -> {new_tokens} "
+              f"({cand_eval['token_totals']})", flush=True)
         history.append({"generation": g, "status": status, "attempt": g, "id": cand.name,
                         "meta": meta_snap, "dev": _gen_snapshot(cand_eval), "holdout": None,
                         "tokens_before": cur_tokens, "tokens_after": new_tokens})
@@ -203,18 +229,20 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
             best = {"gen": g, "dev": cand_eval}
         (root / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
 
-    print("== holdout evaluation (never seen by the meta-agent) ==", flush=True)
-    hold_best = evals.evaluate(gens / f"gen-{best['gen']}", "holdout", root / "eval" / "holdout-best",
-                               workers=workers, model=model, sandbox_mode=sandbox_mode, meter_out=True)
+    print(f"== holdout evaluation (never seen by the meta-agent), {repeats} repeats ==", flush=True)
+    hold_best = evals.evaluate_repeated(gens / f"gen-{best['gen']}", "holdout", root / "eval" / "holdout-best",
+                                        repeats=repeats, workers=workers, model=model,
+                                        sandbox_mode=sandbox_mode, meter_out=True)
     if best["gen"] == 0:
         hold_base = hold_best
     else:
-        hold_base = evals.evaluate(gens / "gen-0", "holdout", root / "eval" / "holdout-gen-0",
-                                   workers=workers, model=model, sandbox_mode=sandbox_mode, meter_out=True)
+        hold_base = evals.evaluate_repeated(gens / "gen-0", "holdout", root / "eval" / "holdout-gen-0",
+                                            repeats=repeats, workers=workers, model=model,
+                                            sandbox_mode=sandbox_mode, meter_out=True)
 
     summary = {
         "root": str(root),
-        "model": model or "default",
+        "model": effective_model,
         "generations_requested": generations,
         "best_gen": best["gen"],
         "dev_baseline": _gen_snapshot(base_eval),
@@ -229,6 +257,19 @@ def run(generations: int, workers: int, model: str | None, out: Path, sandbox_mo
     return summary
 
 
+def _score_tokens(d: dict) -> tuple[str, str, str]:
+    cost = "n/a" if d.get("cost_usd") is None else f"${d['cost_usd']:.4f}"
+    scores = d.get("scores")
+    if scores and len(set(scores)) > 1:
+        score = f"{d['score']:.3f} {scores}"
+    else:
+        score = f"{d['score']:.3f} ({d['passed']}/{d['total']})"
+    toks = f"{d['tokens']:,}"
+    if d.get("token_totals") and len(set(d["token_totals"])) > 1:
+        toks += f" {d['token_totals']}"
+    return score, toks, cost
+
+
 def _write_report(root: Path, s: dict) -> None:
     lines = [
         f"# Harness RSI run {root.name}",
@@ -237,42 +278,45 @@ def _write_report(root: Path, s: dict) -> None:
         f"- generations requested: {s['generations_requested']}",
         f"- best accepted generation: gen-{s['best_gen']}",
         "",
-        "| gen | status | dev score | dev tokens | dev cost | meta turns |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| gen | status | dev score | dev tokens (median, repeats) | dev cost | meta turns | meta tokens |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for h in s["history"]:
         d = h.get("dev")
+        m = h.get("meta") or {}
+        mt = m.get("prompt_tokens", 0) + m.get("completion_tokens", 0)
         if d:
-            cost = "n/a" if d.get("cost_usd") is None else f"${d['cost_usd']:.4f}"
-            toks = d["prompt_tokens"] + d["completion_tokens"]
-            lines.append(f"| gen-{h['id'].split('-')[-1]} (attempt {h['attempt']}) | {h['status']} | "
-                         f"{d['score']:.3f} ({d['passed']}/{d['total']}) | {toks:,} | {cost} | "
-                         f"{(h.get('meta') or {}).get('turns', '-')} |")
+            score, toks, cost = _score_tokens(d)
+            label = f"gen-{h['id'].split('-')[-1]} (attempt {h['attempt']})"
+            lines.append(f"| {label} | {h['status']} | {score} | {toks} | {cost} | {m.get('turns', '-')} | {mt:,} |")
         else:
-            lines.append(f"| {h['id']} | {h['status']} | n/a | n/a | n/a | "
-                         f"{(h.get('meta') or {}).get('turns', '-')} |")
+            lines.append(f"| {h['id']} | {h['status']} | n/a | n/a | n/a | {m.get('turns', '-')} | {mt:,} |")
+
     def row(label, d):
-        cost = "n/a" if d.get("cost_usd") is None else f"${d['cost_usd']:.4f}"
-        toks = d["prompt_tokens"] + d["completion_tokens"]
-        return f"| {label} | {d['score']:.3f} ({d['passed']}/{d['total']}) | {toks:,} | {cost} |"
+        score, toks, cost = _score_tokens(d)
+        return f"| {label} | {score} | {toks} | {cost} |"
+
     lines += [
         "",
         "## Holdout (not shown to the meta-agent)",
         "",
-        "| harness | score | tokens | cost |",
+        "| harness | score | tokens (median, repeats) | cost |",
         "| --- | --- | --- | --- |",
         row("gen-0 baseline", s["holdout_baseline"]),
         row(f"gen-{s['best_gen']} best", s["holdout_best"]),
         "",
         "## Dev best vs baseline",
         "",
-        "| harness | score | tokens | cost |",
+        "| harness | score | tokens (median, repeats) | cost |",
         "| --- | --- | --- | --- |",
         row("gen-0 baseline", s["dev_baseline"]),
         row(f"gen-{s['best_gen']} best", s["dev_best"]),
         "",
-        "Per-task details are in `history.json`; candidate edits are in `diff-gen-*.patch`;",
-        "sandboxes (transcripts included) are under `eval/<split>/<task>/`.",
+        "Dev per-task details and meta finish reasons are in `history.json`; `summary.json` also",
+        "includes holdout per-task details. Evaluated candidate diffs are in `diff-gen-*.patch`.",
+        "Sandboxes (transcripts included) are under `eval/gen-<g>-dev/pass-<r>/<task>/` for dev and",
+        "`eval/holdout-best/pass-<r>/<task>/` for holdout. If the best is not gen-0, baseline",
+        "holdout sandboxes are under `eval/holdout-gen-0/pass-<r>/<task>/` instead of reusing holdout-best.",
         "",
     ]
     (root / "report.md").write_text("\n".join(lines), encoding="utf-8")
@@ -284,6 +328,7 @@ def main() -> int:
     r = sub.add_parser("run", help="run the RSI loop")
     r.add_argument("--generations", type=int, default=3)
     r.add_argument("--workers", type=int, default=4)
+    r.add_argument("--repeats", type=int, default=2, help="eval passes per split (median tokens, mean score)")
     r.add_argument("--model", default=None)
     r.add_argument("--out", type=Path, default=HERE / "runs")
     r.add_argument("--sandbox", choices=["bwrap", "none"], default=None)
@@ -295,12 +340,14 @@ def main() -> int:
     if a.cmd == "run":
         if a.eval:
             stamp = a.tag or time.strftime("%Y%m%d-%H%M%S")
-            out = evals.evaluate(a.gen_dir, a.eval, a.out / f"eval-{stamp}", workers=a.workers,
-                                 model=a.model, sandbox_mode=a.sandbox, meter_out=True)
-            print(json.dumps({k: out[k] for k in ("split", "score", "passed", "total", "prompt_tokens",
-                                                 "completion_tokens", "cost_usd", "elapsed_s")}, indent=1))
+            out = evals.evaluate_repeated(a.gen_dir, a.eval, a.out / f"eval-{stamp}", repeats=a.repeats,
+                                          workers=a.workers, model=a.model, sandbox_mode=a.sandbox,
+                                          meter_out=True)
+            keys = ("split", "repeats", "score", "scores", "passed", "total", "tokens", "token_totals",
+                    "prompt_tokens", "completion_tokens", "cost_usd", "elapsed_s")
+            print(json.dumps({k: out[k] for k in keys}, indent=1))
             return 0
-        run(a.generations, a.workers, a.model, a.out, a.sandbox)
+        run(a.generations, a.workers, a.model, a.out, a.sandbox, a.repeats)
     return 0
 
 

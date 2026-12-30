@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic shell-agent task suite: 12 dev tasks + 12 holdout tasks.
+"""Deterministic shell-agent task suite: 16 dev tasks + 15 holdout tasks.
 
 Each task has:
   prompt   the exact user message handed to the harness
