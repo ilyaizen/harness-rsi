@@ -130,7 +130,7 @@ def evaluate_repeated(gen_dir: str | Path, split: str, root: str | Path, repeats
     return {
         "split": split,
         "gen_dir": str(gen_dir),
-        "repeats": repeats,
+        "repeats": len(passes),
         "score": round(sum(scores) / len(scores), 4),
         "scores": scores,
         "passed": round(sum(p["passed"] for p in passes) / len(passes), 2),

@@ -4,9 +4,9 @@
 generation 0 is a fixed baseline harness. At each step the harness itself runs a
 meta-task in which it edits prompt.md / notes.md / knobs.json based on the dev
 suite results, then a verification gate evaluates the candidate on the same dev
-suite and keeps the edit only if the score rises (or ties with strictly fewer
-tokens). Holdout tasks are never shown to the meta-agent; they are evaluated at
-the end to check whether dev gains transfer.
+suite and keeps the edit only if the score rises, or ties with at least 5% fewer
+median total tokens (median over repeats). Holdout tasks are never shown to the
+meta-agent; they are evaluated at the end to check whether dev gains transfer.
 
 Usage:
   python3 rsi.py run --generations 3 --workers 4 [--model MODEL] [--out runs]
